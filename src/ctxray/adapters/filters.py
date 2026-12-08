@@ -67,6 +67,12 @@ SKIP_PREFIXES = (
     "Review the entropy",
     "Migrate the ",
     "[Image: source:",
+    # Claude Code text injected into the user turn (older logs lack flags)
+    "Stop hook feedback:",
+    "[Workflow harness",
+    "[SYSTEM NOTIFICATION",
+    "Another Claude session sent a message",
+    "The coordinator sent a message",
     # System/error messages
     "Unknown skill:",
     "Unknown command:",

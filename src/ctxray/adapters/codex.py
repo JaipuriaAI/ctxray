@@ -6,6 +6,15 @@ Each JSONL line has a ``type`` + ``payload`` structure with event types:
 token_count, exec_command_end), and ``response_item`` (local_shell_call,
 function_call).
 
+Newer Codex releases no longer write ``event_msg``/``user_message`` or
+``agent_message``. User and assistant text arrives only as
+``response_item``/``message`` items with ``role`` and a ``content`` list,
+and tools also appear as ``custom_tool_call``. User messages in that format
+mix the typed prompt with injected context blocks (``<environment_context>``,
+AGENTS.md instructions, heartbeats, hook prompts), which are stripped.
+A file is read in the old style when it contains any ``user_message`` event,
+so a prompt is never counted twice.
+
 Ref: https://github.com/openai/codex
 """
 
@@ -24,6 +33,63 @@ if TYPE_CHECKING:
     from ctxray.core.conversation import ConversationTurn
 
 _DEFAULT_CODEX_HOME = "~/.codex"
+
+_INJECTED_PREFIXES = (
+    "<",  # <environment_context>, <heartbeat>, <hook_prompt ...>, <in-app-browser-context> ...
+    "# AGENTS.md instructions",
+    "# Files mentioned by the user",
+)
+_REQUEST_MARKER = "## My request for Codex:"
+
+
+def _content_text(content: object, part_types: tuple[str, ...]) -> list[str]:
+    """Return the text of content parts whose type is in ``part_types``."""
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    texts: list[str] = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in part_types:
+            text = part.get("text")
+            if isinstance(text, str):
+                texts.append(text)
+    return texts
+
+
+def extract_user_text(payload: dict) -> str:
+    """Return only the text the person typed in a new-format user message."""
+    kept: list[str] = []
+    for text in _content_text(payload.get("content"), ("input_text", "text")):
+        if _REQUEST_MARKER in text:
+            text = text.split(_REQUEST_MARKER, 1)[1]
+        stripped = text.strip()
+        if not stripped or stripped.startswith(_INJECTED_PREFIXES):
+            continue
+        kept.append(stripped)
+    return "\n\n".join(kept)
+
+
+def extract_assistant_text(payload: dict) -> str:
+    """Return the visible text of a new-format assistant message."""
+    texts = _content_text(payload.get("content"), ("output_text", "text"))
+    return " ".join(t.strip() for t in texts if t.strip())
+
+
+def _is_new_user_message(line_type: str, payload: dict) -> bool:
+    return (
+        line_type == "response_item"
+        and payload.get("type") == "message"
+        and payload.get("role") == "user"
+    )
+
+
+def _is_new_assistant_message(line_type: str, payload: dict) -> bool:
+    return (
+        line_type == "response_item"
+        and payload.get("type") == "message"
+        and payload.get("role") == "assistant"
+    )
 
 
 class CodexAdapter(BaseAdapter):
@@ -50,6 +116,7 @@ class CodexAdapter(BaseAdapter):
         prompts: list[Prompt] = []
         session_id = self._session_id_from_path(path)
         project = ""
+        legacy = self._has_legacy_user_events(path)
 
         for line_data in self._iter_lines(path):
             # Extract project from session_meta
@@ -61,21 +128,27 @@ class CodexAdapter(BaseAdapter):
                 continue
 
             payload = line_data.get("payload", {})
+            if not isinstance(payload, dict):
+                continue
             payload_type = payload.get("type", "")
 
-            if payload_type == "user_message":
-                text = payload.get("message", "").strip()
-                if not should_keep_prompt(text):
-                    continue
-                prompts.append(
-                    Prompt(
-                        text=text,
-                        source=self.name,
-                        session_id=session_id,
-                        project=project,
-                        timestamp=line_data.get("timestamp", ""),
-                    )
+            if legacy and payload_type == "user_message":
+                text = (payload.get("message") or "").strip()
+            elif not legacy and _is_new_user_message(line_data.get("type", ""), payload):
+                text = extract_user_text(payload)
+            else:
+                continue
+            if not should_keep_prompt(text):
+                continue
+            prompts.append(
+                Prompt(
+                    text=text,
+                    source=self.name,
+                    session_id=session_id,
+                    project=project,
+                    timestamp=line_data.get("timestamp", ""),
                 )
+            )
 
         return prompts
 
@@ -85,6 +158,7 @@ class CodexAdapter(BaseAdapter):
 
         turns: list[ConversationTurn] = []
         turn_index = 0
+        legacy = self._has_legacy_user_events(path)
 
         # Accumulator for the current assistant turn
         asst_text = ""
@@ -137,9 +211,18 @@ class CodexAdapter(BaseAdapter):
             timestamp = line_data.get("timestamp", "")
 
             # User message → flush assistant, emit user turn
-            if payload_type == "user_message":
+            is_user = (legacy and payload_type == "user_message") or (
+                not legacy
+                and isinstance(payload, dict)
+                and _is_new_user_message(line_type, payload)
+            )
+            if is_user:
+                text = (
+                    (payload.get("message") or "").strip()
+                    if payload_type == "user_message"
+                    else extract_user_text(payload)
+                )
                 _flush_assistant()
-                text = payload.get("message", "").strip()
                 if not should_keep_prompt(text):
                     continue
                 turns.append(
@@ -154,11 +237,20 @@ class CodexAdapter(BaseAdapter):
                 continue
 
             # Agent message → start or continue assistant turn
-            if payload_type == "agent_message":
+            is_asst = (legacy and payload_type == "agent_message" and line_type == "event_msg") or (
+                not legacy
+                and isinstance(payload, dict)
+                and _is_new_assistant_message(line_type, payload)
+            )
+            if is_asst:
                 if not in_assistant_turn:
                     in_assistant_turn = True
                     asst_timestamp = timestamp
-                msg = payload.get("message", "")
+                msg = (
+                    payload.get("message") or ""
+                    if payload_type == "agent_message"
+                    else extract_assistant_text(payload)
+                )
                 if msg:
                     asst_text += (" " + msg) if asst_text else msg
                 continue
@@ -174,8 +266,11 @@ class CodexAdapter(BaseAdapter):
                 asst_tool_names.append(tool_name)
                 continue
 
-            # Tool call: function_call
-            if line_type == "response_item" and payload_type == "function_call":
+            # Tool call: function_call (and custom_tool_call in newer releases)
+            if line_type == "response_item" and payload_type in (
+                "function_call",
+                "custom_tool_call",
+            ):
                 if not in_assistant_turn:
                     in_assistant_turn = True
                     asst_timestamp = timestamp
@@ -224,6 +319,19 @@ class CodexAdapter(BaseAdapter):
         if len(rest) > 36:
             return rest[-36:]
         return rest
+
+    @classmethod
+    def _has_legacy_user_events(cls, path: Path) -> bool:
+        """True when the file uses the older event_msg/user_message records."""
+        for line_data in cls._iter_lines(path):
+            payload = line_data.get("payload")
+            if (
+                line_data.get("type") == "event_msg"
+                and isinstance(payload, dict)
+                and payload.get("type") == "user_message"
+            ):
+                return True
+        return False
 
     @staticmethod
     def _iter_lines(path: Path):

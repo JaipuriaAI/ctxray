@@ -44,6 +44,24 @@ def _extract_text(message: dict[str, object]) -> str:
     return cleaned if cleaned else raw
 
 
+def _is_typed_by_person(entry: dict[str, object]) -> bool:
+    """Return True when a user entry is text the person typed.
+
+    Recent Claude Code versions mark machine-written "user" messages: hook
+    feedback, skill bodies and peer-session messages carry ``isMeta``;
+    subagent transcripts carry ``isSidechain``; compaction summaries carry
+    ``isCompactSummary``; and ``origin.kind`` names the sender (``human`` for
+    typed input, ``peer``/``task-notification``/``plugin``/``coordinator``
+    otherwise). Older logs have none of these fields and are kept.
+    """
+    if entry.get("isMeta") or entry.get("isSidechain") or entry.get("isCompactSummary"):
+        return False
+    origin = entry.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return False
+    return True
+
+
 class ClaudeCodeAdapter(BaseAdapter):
     """Adapter for Claude Code JSONL session files."""
 
@@ -78,6 +96,8 @@ class ClaudeCodeAdapter(BaseAdapter):
 
                 message = entry.get("message", {})
                 if message.get("role") != "user":
+                    continue
+                if not _is_typed_by_person(entry):
                     continue
 
                 text = _extract_text(message)
@@ -130,6 +150,8 @@ class ClaudeCodeAdapter(BaseAdapter):
                 timestamp = str(entry.get("timestamp", ""))
 
                 if role == "user":
+                    if not _is_typed_by_person(entry):
+                        continue
                     text = _extract_text(message)
                     if not should_keep_prompt(text):
                         continue

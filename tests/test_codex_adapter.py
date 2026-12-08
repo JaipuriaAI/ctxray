@@ -317,3 +317,145 @@ class TestSessionId:
         path = Path("rollout-short.jsonl")
         sid = adapter._session_id_from_path(path)
         assert sid == "short"
+
+
+# Newer Codex releases write user and assistant text only as response_item
+# messages, and wrap the typed prompt with injected context blocks.
+NEW_FORMAT_SESSION = [
+    {
+        "timestamp": "2026-12-01T09:00:00Z",
+        "type": "session_meta",
+        "payload": {
+            "id": "abcd1234-5678-9abc-def0-123456789abc",
+            "cwd": "/Users/chris/projects/myapp",
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:00:01Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "You are Codex, a coding agent."}],
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:00:02Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "# AGENTS.md instructions for /Users/chris\n\nBe brief.",
+                },
+                {
+                    "type": "input_text",
+                    "text": (
+                        "<environment_context>\n  <cwd>/Users/chris</cwd>\n</environment_context>"
+                    ),
+                },
+            ],
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:00:03Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Fix the authentication bug in login.py"}],
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:00:05Z",
+        "type": "response_item",
+        "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch"},
+    },
+    {
+        "timestamp": "2026-12-01T09:00:06Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Fixed the token check in login.py."}],
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:05:00Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "<heartbeat>\n  <automation>tick</automation>\n</heartbeat>",
+                }
+            ],
+        },
+    },
+    {
+        "timestamp": "2026-12-01T09:06:00Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": (
+                        "# Files mentioned by the user:\n\n## login.py\n\n"
+                        "## My request for Codex:\nNow add a regression test for that bug"
+                    ),
+                }
+            ],
+        },
+    },
+]
+
+
+class TestNewRolloutFormat:
+    def test_parse_session_keeps_only_typed_prompts(self, tmp_path: Path) -> None:
+        path = _write_rollout(tmp_path, NEW_FORMAT_SESSION)
+        prompts = CodexAdapter(codex_home=tmp_path).parse_session(path)
+        assert [p.text for p in prompts] == [
+            "Fix the authentication bug in login.py",
+            "Now add a regression test for that bug",
+        ]
+        assert all(p.project == "myapp" for p in prompts)
+        assert prompts[0].timestamp == "2026-12-01T09:00:03Z"
+
+    def test_parse_conversation_has_user_and_assistant_turns(self, tmp_path: Path) -> None:
+        path = _write_rollout(tmp_path, NEW_FORMAT_SESSION)
+        turns = CodexAdapter(codex_home=tmp_path).parse_conversation(path)
+        assert [t.role for t in turns] == ["user", "assistant", "user"]
+        assert turns[1].text == "Fixed the token check in login.py."
+        assert turns[1].tool_names == ["apply_patch"]
+
+    def test_legacy_file_is_not_double_counted(self, tmp_path: Path) -> None:
+        lines = [
+            {
+                "timestamp": "t1",
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "Fix the authentication bug in login.py",
+                },
+            },
+            {
+                "timestamp": "t1",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Fix the authentication bug in login.py"}
+                    ],
+                },
+            },
+        ]
+        path = _write_rollout(tmp_path, lines)
+        prompts = CodexAdapter(codex_home=tmp_path).parse_session(path)
+        assert len(prompts) == 1

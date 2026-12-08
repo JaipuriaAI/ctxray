@@ -358,3 +358,65 @@ def test_skill_invocations_pass_filter():
     # Regular prompts also pass
     assert should_keep_prompt("请使用Python写一个排序函数")
     assert should_keep_prompt("what does the brainstorming workflow do?")
+
+
+def _write_flagged_session(path):
+    import json
+
+    def user(text, **extra):
+        return {
+            "type": "user",
+            "timestamp": "2026-11-01T10:00:00Z",
+            "message": {"role": "user", "content": text},
+            **extra,
+        }
+
+    lines = [
+        user("Please refactor the payment retry logic", origin={"kind": "human"}),
+        user("Wiki session discipline: completion needs review now", isMeta=True),
+        user("Report from a peer session about the database", origin={"kind": "peer"}),
+        user("Background task finished with exit code zero", origin={"kind": "task-notification"}),
+        user("You are a reviewer. Read the brief and report back", isSidechain=True),
+        user("Summary of the earlier part of this conversation", isCompactSummary=True),
+        user("Add a test for the empty cart case please"),
+        {
+            "type": "assistant",
+            "timestamp": "2026-11-01T10:01:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+
+
+def test_skips_machine_written_user_messages(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_flagged_session(f)
+    texts = [p.text for p in ClaudeCodeAdapter().parse_session(f)]
+    assert texts == [
+        "Please refactor the payment retry logic",
+        "Add a test for the empty cart case please",
+    ]
+
+
+def test_conversation_skips_machine_written_user_messages(tmp_path):
+    f = tmp_path / "s.jsonl"
+    _write_flagged_session(f)
+    turns = ClaudeCodeAdapter().parse_conversation(f)
+    user_texts = [t.text for t in turns if t.role == "user"]
+    assert user_texts == [
+        "Please refactor the payment retry logic",
+        "Add a test for the empty cart case please",
+    ]
+
+
+def test_skips_unflagged_hook_feedback_prefix(tmp_path):
+    import json
+
+    f = tmp_path / "s.jsonl"
+    entry = {
+        "type": "user",
+        "timestamp": "2026-11-01T10:00:00Z",
+        "message": {"role": "user", "content": "Stop hook feedback: run the tests again"},
+    }
+    f.write_text(json.dumps(entry) + "\n")
+    assert ClaudeCodeAdapter().parse_session(f) == []

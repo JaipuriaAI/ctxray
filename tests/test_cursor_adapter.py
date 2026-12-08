@@ -86,6 +86,17 @@ class TestCursorDiskKV:
             prompts = _extract_prompts_from_vscdb(db_path, "test")
             assert prompts == []
 
+    def test_skips_null_value_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = {"conversation": [{"type": 1, "text": "Add pagination to the search results"}]}
+            db_path = _make_vscdb(
+                Path(tmp),
+                "cursorDiskKV",
+                [("composerData:empty", None), ("composerData:x", json.dumps(data).encode())],
+            )
+            prompts = _extract_prompts_from_vscdb(db_path, "test")
+            assert [p.text for p in prompts] == ["Add pagination to the search results"]
+
 
 class TestItemTable:
     def test_parses_legacy_chatdata(self) -> None:

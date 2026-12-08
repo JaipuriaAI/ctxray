@@ -63,12 +63,14 @@ def _parse_cursor_disk_kv(conn: sqlite3.Connection, session_id: str) -> list[Pro
         return prompts
 
     for key, value in rows:
+        if value is None:
+            continue
         try:
             if isinstance(value, bytes):
                 data = json.loads(value.decode("utf-8", errors="replace"))
             else:
                 data = json.loads(value)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
             continue
 
         # composerData contains conversation metadata
