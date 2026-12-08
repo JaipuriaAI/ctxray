@@ -73,6 +73,7 @@ SKIP_PREFIXES = (
     "[SYSTEM NOTIFICATION",
     "Another Claude session sent a message",
     "The coordinator sent a message",
+    "Analyze this conversation and determine:",  # double-shot-latte Stop hook
     # System/error messages
     "Unknown skill:",
     "Unknown command:",

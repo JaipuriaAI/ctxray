@@ -116,6 +116,8 @@ class CodexAdapter(BaseAdapter):
         prompts: list[Prompt] = []
         session_id = self._session_id_from_path(path)
         project = ""
+        if self._is_machine_session(path):
+            return []
         legacy = self._has_legacy_user_events(path)
 
         for line_data in self._iter_lines(path):
@@ -158,6 +160,8 @@ class CodexAdapter(BaseAdapter):
 
         turns: list[ConversationTurn] = []
         turn_index = 0
+        if self._is_machine_session(path):
+            return []
         legacy = self._has_legacy_user_events(path)
 
         # Accumulator for the current assistant turn
@@ -319,6 +323,35 @@ class CodexAdapter(BaseAdapter):
         if len(rest) > 36:
             return rest[-36:]
         return rest
+
+    _MACHINE_THREAD_SOURCES = ("guardian_review", "subagent", "automation")
+
+    @classmethod
+    def _is_machine_session(cls, path: Path) -> bool:
+        """Return True for sessions no person typed into.
+
+        Codex Desktop labels each rollout in its ``session_meta`` line.
+        ``guardian_review`` sessions are the auto-approval checker,
+        ``subagent`` sessions get their prompt from a parent agent, and
+        ``automation`` sessions replay a saved scheduled prompt.
+        """
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    entry = json.loads(line)
+                    if entry.get("type") != "session_meta":
+                        return False
+                    payload = entry.get("payload") or {}
+                    if payload.get("thread_source") in cls._MACHINE_THREAD_SOURCES:
+                        return True
+                    source = payload.get("source")
+                    return isinstance(source, dict) and "subagent" in source
+        except (OSError, json.JSONDecodeError):
+            return False
+        return False
 
     @classmethod
     def _has_legacy_user_events(cls, path: Path) -> bool:

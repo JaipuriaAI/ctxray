@@ -459,3 +459,41 @@ class TestNewRolloutFormat:
         path = _write_rollout(tmp_path, lines)
         prompts = CodexAdapter(codex_home=tmp_path).parse_session(path)
         assert len(prompts) == 1
+
+
+class TestMachineSessions:
+    """Sessions no person typed into are skipped as a whole."""
+
+    @staticmethod
+    def _write(path, meta_payload):
+        lines = [
+            {"type": "session_meta", "payload": meta_payload},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Review this approval request now"}],
+                },
+            },
+        ]
+        path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+
+    def test_skips_guardian_subagent_and_automation(self, tmp_path):
+        adapter = CodexAdapter(codex_home=tmp_path)
+        metas = [
+            {"source": {"subagent": {"other": "guardian"}}, "thread_source": "guardian_review"},
+            {"source": {"subagent": {"thread_spawn": {}}}, "thread_source": "subagent"},
+            {"source": "vscode", "thread_source": "automation"},
+        ]
+        for i, meta in enumerate(metas):
+            f = tmp_path / f"m{i}.jsonl"
+            self._write(f, meta)
+            assert adapter.parse_session(f) == []
+            assert adapter.parse_conversation(f) == []
+
+    def test_keeps_user_session(self, tmp_path):
+        adapter = CodexAdapter(codex_home=tmp_path)
+        f = tmp_path / "u.jsonl"
+        self._write(f, {"source": "vscode", "thread_source": "user"})
+        assert [p.text for p in adapter.parse_session(f)] == ["Review this approval request now"]
